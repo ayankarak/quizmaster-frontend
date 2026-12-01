@@ -19,6 +19,7 @@ import AdminQuizzes from "../pages/admin/AdminQuizzes";
 import GenerateQuiz from "../pages/admin/GenerateQuiz";
 import EditQuiz from "../pages/admin/EditQuiz";
 import ExploreQuizzes from "../pages/student/ExploreQuizzes";
+import QuizDetails from "../pages/student/QuizDetails";
 
 function HomeRedirect() {
   const { user, loading } = useAuth();
@@ -81,6 +82,7 @@ function AppRoutes() {
               element={<StudentDashboard />}
             />
             <Route path="quizzes" element={<ExploreQuizzes />} />
+            <Route path="quizzes/:quizId" element={<QuizDetails />} />
           </Route>
         </Route>
 
