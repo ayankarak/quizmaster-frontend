@@ -1,4 +1,3 @@
-
 import {
   BrowserRouter,
   Routes,
@@ -16,6 +15,10 @@ import StudentDashboard from "../pages/student/StudentDashboard";
 
 import ProtectedRoute from "./ProtectedRoute";
 import DashboardLayout from "../components/layout/DashboardLayout";
+import AdminQuizzes from "../pages/admin/AdminQuizzes";
+import GenerateQuiz from "../pages/admin/GenerateQuiz";
+import EditQuiz from "../pages/admin/EditQuiz";
+import ExploreQuizzes from "../pages/student/ExploreQuizzes";
 
 function HomeRedirect() {
   const { user, loading } = useAuth();
@@ -61,6 +64,9 @@ function AppRoutes() {
               path="dashboard"
               element={<AdminDashboard />}
             />
+            <Route path="quizzes" element={<AdminQuizzes />} />
+            <Route path="generate" element={<GenerateQuiz />} />
+            <Route path="quizzes/:quizId/edit" element={<EditQuiz />} />
           </Route>
         </Route>
 
@@ -74,6 +80,7 @@ function AppRoutes() {
               path="dashboard"
               element={<StudentDashboard />}
             />
+            <Route path="quizzes" element={<ExploreQuizzes />} />
           </Route>
         </Route>
 
