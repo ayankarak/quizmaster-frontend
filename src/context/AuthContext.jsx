@@ -33,6 +33,20 @@ export function AuthProvider({ children }) {
     restoreSession();
   }, []);
 
+  // The API client reports an expired / invalid token: end the session so
+  // ProtectedRoute sends the user back to the login page.
+  useEffect(() => {
+    const handleUnauthorized = () => setUser(null);
+
+    window.addEventListener("quizmaster:unauthorized", handleUnauthorized);
+
+    return () =>
+      window.removeEventListener(
+        "quizmaster:unauthorized",
+        handleUnauthorized
+      );
+  }, []);
+
   // Login
   const login = async (credentials) => {
     const response = await AuthService.login(credentials);

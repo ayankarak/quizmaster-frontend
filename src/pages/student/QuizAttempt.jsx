@@ -13,11 +13,28 @@ import {
 } from "lucide-react";
 
 import AttemptService from "../../services/attempt.service";
+import {
+  getErrorDetails,
+  getErrorMessage,
+  isAttemptEndedError,
+  isTransientError,
+} from "../../utils/apiError";
+import {
+  ATTEMPT_STATUS,
+  quizPath,
+  resultPath,
+} from "../../utils/attemptStatus";
 
 const OPTION_KEYS = ["A", "B", "C", "D"];
 
+const AUTOSAVE_DELAY_MS = 500;
+const AUTOSAVE_RETRY_MS = 4000;
+const AUTO_SUBMIT_TRIES = 4;
+const AUTO_SUBMIT_RETRY_MS = 2000;
+
 // One in-flight start request per quiz. React Strict Mode runs effects twice
 // in development; sharing the promise means the backend is called only once.
+// "Start" is create-or-resume, so it is also safe on a page refresh.
 const startRequests = new Map();
 
 function startOnce(quizId) {
@@ -30,6 +47,8 @@ function startOnce(quizId) {
 
   return startRequests.get(quizId);
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const formatTime = (ms) => {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -44,10 +63,12 @@ const formatTime = (ms) => {
 };
 
 // "Marked for review" is a browser-side convenience, kept across refreshes
+const markedKey = (attemptId) => `quizmaster_marked_${attemptId}`;
+
 const readMarked = (attemptId) => {
   try {
     const saved = JSON.parse(
-      sessionStorage.getItem(`quizmaster_marked_${attemptId}`) || "[]"
+      sessionStorage.getItem(markedKey(attemptId)) || "[]"
     );
     return Array.isArray(saved) ? saved : [];
   } catch {
@@ -55,14 +76,11 @@ const readMarked = (attemptId) => {
   }
 };
 
-const getErrorMessage = (err, fallback) =>
-  err.response?.data?.message || fallback;
-
 function QuizAttempt() {
   const { quizId } = useParams();
   const navigate = useNavigate();
 
-  const [status, setStatus] = useState("loading"); // loading | ready | error
+  const [phase, setPhase] = useState("loading"); // loading | ready | error
   const [loadError, setLoadError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -78,16 +96,29 @@ function QuizAttempt() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
 
-  const clockOffsetRef = useRef(0);
+  // Latest values for async code (timers, saves, submit) without stale closures
   const answersRef = useRef({});
   const lastSavedRef = useRef("{}");
+  const attemptIdRef = useRef(null);
+  const clockOffsetRef = useRef(0);
+  const saveChainRef = useRef(Promise.resolve());
+  const retryTimerRef = useRef(null);
   const submitLockRef = useRef(false);
-  const autoSubmitTriggeredRef = useRef(false);
+  const autoSubmitStartedRef = useRef(false);
+  const leavingRef = useRef(false);
+  const flushSaveRef = useRef(null);
 
-  const resultPath = (attemptId) =>
-    `/student/attempts/${attemptId}/result`;
+  const goToResult = useCallback(
+    (attemptId) => {
+      leavingRef.current = true;
+      navigate(resultPath(attemptId), { replace: true });
+    },
+    [navigate]
+  );
 
-  // 1. Create the attempt, or resume the running one (backend decides)
+  // ---------------------------------------------------------------------
+  // 1. Create the attempt, or resume the running one (the backend decides)
+  // ---------------------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
 
@@ -95,43 +126,184 @@ function QuizAttempt() {
       .then((response) => {
         if (cancelled) return;
 
-        const data = response.data;
-        const savedAnswers = data.answers || {};
+        const session = response.data;
 
+        // Already submitted or expired: never show the questions again
+        if (session.status !== ATTEMPT_STATUS.IN_PROGRESS) {
+          goToResult(session.attemptId);
+          return;
+        }
+
+        const savedAnswers = session.answers || {};
+
+        // Align the local clock with the server's, so the countdown is
+        // driven by the backend's expiresAt and not by local time.
         clockOffsetRef.current =
-          new Date(data.serverTime).getTime() - Date.now();
+          new Date(session.serverTime).getTime() - Date.now();
 
+        attemptIdRef.current = session.attemptId;
         answersRef.current = savedAnswers;
         lastSavedRef.current = JSON.stringify(savedAnswers);
 
-        setAttempt(data);
+        setAttempt(session);
         setAnswers(savedAnswers);
-        setMarked(readMarked(data.attemptId));
+        setMarked(readMarked(session.attemptId));
         setCurrentIndex(0);
-        setStatus("ready");
+        setPhase("ready");
       })
       .catch((err) => {
         if (cancelled) return;
 
-        // Already submitted / expired: go straight to the result
-        const attemptId = err.response?.data?.data?.attemptId;
-        if (err.response?.status === 409 && attemptId) {
-          navigate(resultPath(attemptId), { replace: true });
-          return;
-        }
-
         setLoadError(
           getErrorMessage(err, "Unable to start the quiz. Please try again.")
         );
-        setStatus("error");
+        setPhase("error");
       });
 
     return () => {
       cancelled = true;
     };
-  }, [quizId, navigate, reloadKey]);
+  }, [quizId, goToResult, reloadKey]);
 
-  // 2. Countdown driven by the backend's expiresAt
+  // ---------------------------------------------------------------------
+  // 2. Autosave: one request at a time, always sending the newest answers
+  // ---------------------------------------------------------------------
+  const flushSave = useCallback(() => {
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      const attemptId = attemptIdRef.current;
+      if (!attemptId || leavingRef.current) return;
+
+      const snapshot = JSON.stringify(answersRef.current);
+      if (snapshot === lastSavedRef.current) return;
+
+      setSaveState("saving");
+
+      try {
+        await AttemptService.saveAnswers(attemptId, answersRef.current);
+        lastSavedRef.current = snapshot;
+        setSaveState("saved");
+      } catch (err) {
+        // The attempt ended (time ran out): the server already finalized it
+        if (isAttemptEndedError(err)) {
+          goToResult(getErrorDetails(err)?.attemptId ?? attemptId);
+          return;
+        }
+
+        setSaveState("error");
+
+        // Try again shortly; answers are also sent in full on submit
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(
+          () => flushSaveRef.current?.(),
+          AUTOSAVE_RETRY_MS
+        );
+      }
+    });
+
+    return saveChainRef.current;
+  }, [goToResult]);
+
+  // Lets the retry timer call the latest flushSave
+  useEffect(() => {
+    flushSaveRef.current = flushSave;
+  }, [flushSave]);
+
+  // Debounced autosave whenever the answers change
+  useEffect(() => {
+    if (phase !== "ready" || submitting) return undefined;
+
+    if (JSON.stringify(answers) === lastSavedRef.current) return undefined;
+
+    const timer = setTimeout(flushSave, AUTOSAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [answers, phase, submitting, flushSave]);
+
+  // Leaving the page inside the app (sidebar, back button): send any answers
+  // that are still waiting for the autosave debounce, then stop the retry timer.
+  useEffect(
+    () => () => {
+      clearTimeout(retryTimerRef.current);
+      flushSaveRef.current?.();
+    },
+    []
+  );
+
+  // Warn before closing the tab while answers are not saved yet
+  useEffect(() => {
+    const warnIfUnsaved = (event) => {
+      if (
+        !leavingRef.current &&
+        JSON.stringify(answersRef.current) !== lastSavedRef.current
+      ) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    };
+
+    window.addEventListener("beforeunload", warnIfUnsaved);
+    return () => window.removeEventListener("beforeunload", warnIfUnsaved);
+  }, []);
+
+  // ---------------------------------------------------------------------
+  // 3. Submit (manual or automatic)
+  // ---------------------------------------------------------------------
+  const submitQuiz = useCallback(
+    async ({ auto = false } = {}) => {
+      const attemptId = attemptIdRef.current;
+      if (!attemptId || submitLockRef.current) return;
+
+      submitLockRef.current = true;
+      setSubmitting(true);
+      setSubmitError("");
+      clearTimeout(retryTimerRef.current);
+
+      try {
+        // Let any autosave that is already running finish first, so it can
+        // never land after (and be confused with) the final submission.
+        await saveChainRef.current;
+
+        const tries = auto ? AUTO_SUBMIT_TRIES : 1;
+
+        for (let attemptNumber = 1; ; attemptNumber += 1) {
+          try {
+            // The full, latest answers are always sent with the submission
+            await AttemptService.submitAttempt(attemptId, answersRef.current);
+            break;
+          } catch (err) {
+            if (isAttemptEndedError(err)) break;
+
+            if (attemptNumber < tries && isTransientError(err)) {
+              await sleep(AUTO_SUBMIT_RETRY_MS);
+              continue;
+            }
+
+            throw err;
+          }
+        }
+
+        goToResult(attemptId);
+      } catch (err) {
+        // Time is up and the server could not be reached: the backend
+        // finalizes the attempt from the saved answers when the result is
+        // requested, so the student is not left stuck on a dead quiz.
+        if (auto) {
+          goToResult(attemptId);
+          return;
+        }
+
+        submitLockRef.current = false;
+        setSubmitting(false);
+        setSubmitError(
+          getErrorMessage(err, "Could not submit the quiz. Please try again.")
+        );
+      }
+    },
+    [goToResult]
+  );
+
+  // ---------------------------------------------------------------------
+  // 4. Countdown driven by the backend's expiresAt
+  // ---------------------------------------------------------------------
   useEffect(() => {
     if (!attempt) return undefined;
 
@@ -142,79 +314,36 @@ function QuizAttempt() {
       );
 
     tick();
-    const timer = setInterval(tick, 500);
+    const timer = setInterval(tick, 250);
 
-    return () => clearInterval(timer);
+    // Background tabs throttle timers: re-check as soon as the tab is back
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [attempt]);
 
-  // 3. Submit (manual or automatic)
-  const submitQuiz = useCallback(async () => {
-    if (!attempt || submitLockRef.current) return;
-
-    submitLockRef.current = true;
-    setSubmitting(true);
-    setSubmitError("");
-
-    try {
-      await AttemptService.submitAttempt(
-        attempt.attemptId,
-        answersRef.current
-      );
-      navigate(resultPath(attempt.attemptId), { replace: true });
-    } catch (err) {
-      // Attempt was already finalized elsewhere (e.g. expired on resume)
-      if (
-        err.response?.status === 400 &&
-        /already ended/i.test(err.response?.data?.message || "")
-      ) {
-        navigate(resultPath(attempt.attemptId), { replace: true });
-        return;
-      }
-
-      submitLockRef.current = false;
-      setSubmitting(false);
-      setSubmitError(
-        getErrorMessage(err, "Could not submit the quiz. Please try again.")
-      );
-    }
-  }, [attempt, navigate]);
-
-  // 4. Auto-submit when time runs out
+  // Auto-submit exactly once when the time runs out
   useEffect(() => {
     if (
       remainingMs === 0 &&
       attempt &&
-      !autoSubmitTriggeredRef.current
+      !autoSubmitStartedRef.current
     ) {
-      autoSubmitTriggeredRef.current = true;
+      autoSubmitStartedRef.current = true;
       setShowConfirm(false);
-      submitQuiz();
+      submitQuiz({ auto: true });
     }
   }, [remainingMs, attempt, submitQuiz]);
 
-  // 5. Autosave (debounced)
-  useEffect(() => {
-    if (!attempt || submitting) return undefined;
-
-    const snapshot = JSON.stringify(answers);
-    if (snapshot === lastSavedRef.current) return undefined;
-
-    const timer = setTimeout(async () => {
-      setSaveState("saving");
-
-      try {
-        await AttemptService.saveAnswers(attempt.attemptId, answers);
-        lastSavedRef.current = snapshot;
-        setSaveState("saved");
-      } catch {
-        // Answers are still sent in full when the quiz is submitted
-        setSaveState("error");
-      }
-    }, 600);
-
-    return () => clearTimeout(timer);
-  }, [answers, attempt, submitting]);
-
+  // ---------------------------------------------------------------------
+  // Derived data and handlers
+  // ---------------------------------------------------------------------
   const questions = useMemo(() => attempt?.questions ?? [], [attempt]);
   const currentQuestion = questions[currentIndex];
 
@@ -230,11 +359,14 @@ function QuizAttempt() {
     () => questions.filter(isAnswered).length,
     [questions, isAnswered]
   );
+
   const markedCount = marked.filter((id) =>
-    questions.some((q) => q.questionId === id)
+    questions.some((question) => question.questionId === id)
   ).length;
 
   const selectAnswer = (questionId, option) => {
+    if (submitLockRef.current) return;
+
     const next = { ...answersRef.current, [String(questionId)]: option };
     answersRef.current = next;
     setAnswers(next);
@@ -248,7 +380,7 @@ function QuizAttempt() {
 
       try {
         sessionStorage.setItem(
-          `quizmaster_marked_${attempt.attemptId}`,
+          markedKey(attempt.attemptId),
           JSON.stringify(next)
         );
       } catch {
@@ -259,44 +391,53 @@ function QuizAttempt() {
     });
   };
 
-  // ---------- Loading / error ----------
-  if (status === "loading") {
+  // ---------- Loading / error / empty ----------
+  if (phase === "loading") {
     return (
-      <div className="flex min-h-96 items-center justify-center gap-3 text-slate-500">
+      <div
+        role="status"
+        className="flex min-h-96 items-center justify-center gap-3 text-slate-500"
+      >
         <LoaderCircle className="animate-spin" size={22} />
         Preparing your quiz...
       </div>
     );
   }
 
-  if (status === "error" || !attempt || !currentQuestion) {
+  if (phase === "error" || !attempt || !currentQuestion) {
+    const isEmpty = phase === "ready" && attempt && questions.length === 0;
+
     return (
       <div className="mx-auto max-w-xl rounded-2xl border border-red-200 bg-red-50 p-8 text-center">
         <AlertCircle className="mx-auto text-red-500" size={36} />
 
         <h2 className="mt-4 text-xl font-bold text-slate-900">
-          Unable to start quiz
+          {isEmpty ? "No questions found" : "Unable to start quiz"}
         </h2>
 
-        <p className="mt-2 text-sm text-red-600">
-          {loadError || "This quiz could not be loaded."}
+        <p role="alert" className="mt-2 text-sm text-red-600">
+          {isEmpty
+            ? "This attempt has no questions. Please contact your instructor."
+            : loadError || "This quiz could not be loaded."}
         </p>
 
         <div className="mt-5 flex flex-col justify-center gap-3 sm:flex-row">
-          <button
-            type="button"
-            onClick={() => {
-              setStatus("loading");
-              setLoadError("");
-              setReloadKey((key) => key + 1);
-            }}
-            className="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700"
-          >
-            Try again
-          </button>
+          {!isEmpty && (
+            <button
+              type="button"
+              onClick={() => {
+                setPhase("loading");
+                setLoadError("");
+                setReloadKey((key) => key + 1);
+              }}
+              className="rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700"
+            >
+              Try again
+            </button>
+          )}
 
           <Link
-            to={`/student/quizzes/${quizId}`}
+            to={quizPath(quizId)}
             className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
           >
             <ArrowLeft size={17} />
@@ -317,7 +458,7 @@ function QuizAttempt() {
     idle: "Answers save automatically",
     saving: "Saving...",
     saved: "All answers saved",
-    error: "Save failed - will retry on next change",
+    error: "Save failed - retrying automatically",
   }[saveState];
 
   return (
@@ -328,7 +469,12 @@ function QuizAttempt() {
           <h1 className="truncate text-xl font-bold text-slate-900">
             {attempt.title}
           </h1>
-          <p className="mt-1 flex items-center gap-2 text-xs text-slate-500">
+          <p
+            aria-live="polite"
+            className={`mt-1 flex items-center gap-2 text-xs ${
+              saveState === "error" ? "text-red-600" : "text-slate-500"
+            }`}
+          >
             <Save size={14} />
             {saveLabel}
           </p>
@@ -336,12 +482,13 @@ function QuizAttempt() {
 
         <div className="flex items-center gap-3">
           <div
+            role="timer"
+            aria-label="Time remaining"
             className={`flex items-center gap-2 rounded-xl px-4 py-2.5 font-mono text-lg font-bold ${
               lowTime
                 ? "bg-red-50 text-red-600"
                 : "bg-indigo-50 text-indigo-700"
             }`}
-            aria-label="Time remaining"
           >
             <Clock3 size={19} />
             {remainingMs === null ? "--:--" : formatTime(remainingMs)}
@@ -359,6 +506,16 @@ function QuizAttempt() {
         </div>
       </section>
 
+      {submitting && remainingMs === 0 && (
+        <div
+          role="status"
+          className="flex items-center gap-3 rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-800"
+        >
+          <LoaderCircle className="animate-spin" size={18} />
+          Time is up. Submitting your answers...
+        </div>
+      )}
+
       {submitError && !showConfirm && (
         <div
           role="alert"
@@ -367,7 +524,7 @@ function QuizAttempt() {
           <span>{submitError}</span>
           <button
             type="button"
-            onClick={submitQuiz}
+            onClick={() => submitQuiz()}
             className="rounded-lg bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-700"
           >
             Retry submit
@@ -386,6 +543,7 @@ function QuizAttempt() {
             <button
               type="button"
               onClick={() => toggleMarked(currentQuestion.questionId)}
+              aria-pressed={isMarked}
               className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                 isMarked
                   ? "border-amber-300 bg-amber-50 text-amber-700"
@@ -401,7 +559,7 @@ function QuizAttempt() {
             {currentQuestion.questionText}
           </h2>
 
-          <div className="mt-6 space-y-3" role="radiogroup">
+          <div className="mt-6 space-y-3" role="radiogroup" aria-label="Answer options">
             {OPTION_KEYS.map((key) => {
               const checked = selected === key;
 
@@ -442,9 +600,8 @@ function QuizAttempt() {
           {selected && (
             <button
               type="button"
-              onClick={() =>
-                selectAnswer(currentQuestion.questionId, null)
-              }
+              onClick={() => selectAnswer(currentQuestion.questionId, null)}
+              disabled={submitting}
               className="mt-3 text-xs font-medium text-slate-500 underline hover:text-slate-700"
             >
               Clear answer
@@ -492,6 +649,7 @@ function QuizAttempt() {
           <p className="mt-1 text-xs text-slate-500">
             {answeredCount} answered, {questions.length - answeredCount}{" "}
             unanswered
+            {markedCount > 0 ? `, ${markedCount} marked` : ""}
           </p>
 
           <div className="mt-4 grid grid-cols-5 gap-2">
@@ -502,10 +660,8 @@ function QuizAttempt() {
 
               let style =
                 "border-slate-200 bg-white text-slate-600 hover:bg-slate-50";
-              if (answered)
-                style = "border-green-500 bg-green-500 text-white";
-              if (flagged)
-                style = "border-amber-400 bg-amber-400 text-white";
+              if (answered) style = "border-green-500 bg-green-500 text-white";
+              if (flagged) style = "border-amber-400 bg-amber-400 text-white";
 
               return (
                 <button
@@ -614,7 +770,7 @@ function QuizAttempt() {
 
               <button
                 type="button"
-                onClick={submitQuiz}
+                onClick={() => submitQuiz()}
                 disabled={submitting}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-green-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-green-700 disabled:opacity-50"
               >

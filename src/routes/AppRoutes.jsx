@@ -22,6 +22,7 @@ import ExploreQuizzes from "../pages/student/ExploreQuizzes";
 import QuizDetails from "../pages/student/QuizDetails";
 import QuizAttempt from "../pages/student/QuizAttempt";
 import QuizResult from "../pages/student/QuizResult";
+import MyAttempts from "../pages/student/MyAttempts";
 
 function HomeRedirect() {
   const { user, loading } = useAuth();
@@ -79,10 +80,15 @@ function AppRoutes() {
             path="/student"
             element={<DashboardLayout role="STUDENT" />}
           >
+            <Route
+              index
+              element={<Navigate to="dashboard" replace />}
+            />
             <Route path="dashboard" element={<StudentDashboard />} />
             <Route path="quizzes" element={<ExploreQuizzes />} />
             <Route path="quizzes/:quizId" element={<QuizDetails />} />
             <Route path="quizzes/:quizId/attempt" element={<QuizAttempt />} />
+            <Route path="attempts" element={<MyAttempts />} />
             <Route path="attempts/:attemptId/result" element={<QuizResult />} />
           </Route>
         </Route>

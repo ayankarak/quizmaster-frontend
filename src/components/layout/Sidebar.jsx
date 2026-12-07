@@ -24,7 +24,6 @@ const studentLinks = [
   { name: "Dashboard", path: "/student/dashboard", icon: LayoutDashboard },
   { name: "Explore Quizzes", path: "/student/quizzes", icon: BookOpen },
   { name: "My Attempts", path: "/student/attempts", icon: History },
-  { name: "Leaderboard", path: "/student/leaderboard", icon: Trophy },
 ];
 
 function Sidebar({ role, open, onClose }) {

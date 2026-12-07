@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 
 import QuizService from "../../services/quiz.service";
+import AttemptService from "../../services/attempt.service";
+import { buildAttemptMap, getQuizAction } from "../../utils/attemptStatus";
 
 function ExploreQuizzes() {
   const [quizzes, setQuizzes] = useState([]);
@@ -19,6 +21,15 @@ function ExploreQuizzes() {
   const [difficulty, setDifficulty] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [attemptByQuiz, setAttemptByQuiz] = useState({});
+
+  // The student's attempts decide each card's button (View / Resume / Result).
+  // If this fails the cards still work and simply link to the quiz page.
+  useEffect(() => {
+    AttemptService.getMyAttempts()
+      .then((response) => setAttemptByQuiz(buildAttemptMap(response.data)))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const fetchQuizzes = async () => {
@@ -194,17 +205,27 @@ function ExploreQuizzes() {
 
                   <span className="flex items-center gap-2">
                     <Clock3 size={16} />
-                    {quiz.duration} min
+                    {quiz.durationMinutes ?? quiz.duration} min
                   </span>
                 </div>
 
-                <Link
-                  to={`/student/quizzes/${quiz.id}`}
-                  className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700"
-                >
-                  View Quiz
-                  <ArrowRight size={17} />
-                </Link>
+                {(() => {
+                  const action = getQuizAction(quiz.id, attemptByQuiz[quiz.id]);
+
+                  return (
+                    <Link
+                      to={action.to}
+                      className={`mt-5 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
+                        action.primary
+                          ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                          : "border border-slate-200 text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      {action.label}
+                      <ArrowRight size={17} />
+                    </Link>
+                  );
+                })()}
               </article>
             ))}
           </div>
