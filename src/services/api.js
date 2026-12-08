@@ -1,10 +1,9 @@
-
 import axios from "axios";
 
 const TOKEN_KEY = "quizmaster_token";
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL,
+  baseURL: "https://quizmaster-backend-359h.onrender.com/api",
   headers: {
     "Content-Type": "application/json",
   },
@@ -24,8 +23,7 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// An expired or invalid token on a protected request ends the session.
-// (Failed logins are also 401, so the auth endpoints are left alone.)
+// Handle expired or invalid tokens
 api.interceptors.response.use(
   (response) => response,
   (error) => {
