@@ -1,13 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import {
-  ArrowLeft,
-  Save,
-  Trash2,
-  LoaderCircle,
-  BookOpen,
-  AlertCircle,
-} from "lucide-react";
+import { ArrowLeft, Save, Trash2, LoaderCircle, BookOpen, AlertCircle } from "lucide-react";
 
 import QuizService from "../../services/quiz.service";
 

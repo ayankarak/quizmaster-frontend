@@ -1,14 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import {
-  Sparkles,
-  WandSparkles,
-  LoaderCircle,
-  Save,
-  CheckCircle2,
-  AlertCircle,
-  BookOpen,
-} from "lucide-react";
+import { Sparkles, WandSparkles, LoaderCircle, Save, CheckCircle2, AlertCircle, BookOpen, } from "lucide-react";
 
 import QuizService from "../../services/quiz.service";
 

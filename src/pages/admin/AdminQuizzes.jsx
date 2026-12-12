@@ -1,13 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import {
-  Search,
-  Plus,
-  BookOpen,
-  Trash2,
-  Pencil,
-  RefreshCw,
-} from "lucide-react";
+import { Search, Plus, BookOpen, Trash2, Pencil, RefreshCw, } from "lucide-react";
 
 import QuizService from "../../services/quiz.service";
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Users, BookOpen, Globe, ClipboardList, Sparkles, Plus, ArrowRight, RefreshCw, } from "lucide-react";
+import { Users, BookOpen, Globe, ClipboardList, Sparkles, Plus, ArrowRight, RefreshCw,} from "lucide-react";
 import { Link } from "react-router-dom";
 
 import AdminService from "../../services/admin.service";
